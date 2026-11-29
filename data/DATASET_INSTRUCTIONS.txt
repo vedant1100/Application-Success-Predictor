@@ -1,0 +1,2 @@
+Download the Google Play Store Apps CSV from https://www.kaggle.com/datasets/lava18/google-play-store-apps
+Save it here as googleplaystore.csv. The dataset is not bundled in this project.

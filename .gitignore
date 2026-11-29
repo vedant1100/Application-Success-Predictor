@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+outputs/*
+!outputs/.gitkeep
+data/*.csv
