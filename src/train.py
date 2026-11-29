@@ -241,7 +241,32 @@ def main():
     print("\nFinal classification report:\n", classification_report(y_test, best_pred, zero_division=0))
 
     cm = confusion_matrix(y_test, best_pred)
-    ConfusionMatrixDisplay(cm, display_labels=["Below threshold", "At/above threshold"]).plot(cmap="Blues", values_format="d")
+
+    disp = ConfusionMatrixDisplay(
+    confusion_matrix=cm,
+    display_labels=["Below threshold", "At/above threshold"]
+    )
+
+    disp.plot(cmap="Blues", values_format="d")
+
+    # Add TP, TN, FP, FN labels inside the cells
+    labels = [
+        ["True Negative", "False Positive"],
+        ["False Negative", "True Positive"]
+    ]
+
+    for i in range(2):
+        for j in range(2):
+            disp.ax_.text(
+                j, i,
+                f"\n{labels[i][j]}",
+                ha="center",
+                va="top",
+                color="black",
+                fontsize=11,
+                fontweight="bold"
+            )
+
     plt.title(f"Confusion matrix — {best_name}")
     plt.tight_layout()
     plt.savefig(out / "best_model_confusion_matrix.png", dpi=150)
@@ -299,6 +324,32 @@ def main():
         "random_state": RANDOM_STATE
     }
     (out / "model_metadata.json").write_text(json.dumps(metadata, indent=2))
+
+    # Display successful and unsuccessful predictions
+
+    predictions = best_model.predict(X_test)
+
+    successful_apps = X_test[predictions == 1].copy()
+    unsuccessful_apps = X_test[predictions == 0].copy()
+
+    print("\n========== SUCCESSFUL APP PREDICTIONS ==========")
+    print(f"Total predicted successful apps: {len(successful_apps)}")
+    # print(successful_apps.head(20).to_string())
+
+    print("\n========== UNSUCCESSFUL APP PREDICTIONS ==========")
+    print(f"Total predicted unsuccessful apps: {len(unsuccessful_apps)}")
+    # print(unsuccessful_apps.head(20).to_string())
+
+    # successful_apps.to_csv(
+    #     out / "predicted_successful_apps.csv",
+    #     index=False
+    # )
+
+    # unsuccessful_apps.to_csv(
+    #     out / "predicted_unsuccessful_apps.csv",
+    #     index=False
+    # )
+    
     print(f"\nSaved model, metrics, plots and error analysis in: {out.resolve()}")
 
 if __name__ == "__main__":
