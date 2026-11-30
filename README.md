@@ -50,6 +50,10 @@ From the project root:
 python src/train.py --data data/googleplaystore.csv
 ```
 
+After displaying the classification report, the script asks whether to save it to
+`outputs/baseline_results.txt`. Answering yes overwrites that file; answering no
+leaves it unchanged.
+
 Run hyperparameter tuning as well:
 
 ```bash
@@ -89,6 +93,7 @@ Do not use accuracy alone. Explain false positives (model predicts popular, but 
 
 The script creates an `outputs/` directory containing:
 - `model_comparison.csv`
+- `baseline_results.txt` (when saving is selected at the prompt)
 - `class_distribution.png`
 - `success_by_category.png`
 - `best_model_confusion_matrix.png`

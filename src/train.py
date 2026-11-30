@@ -21,7 +21,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.model_selection import train_test_split, RandomizedSearchCV, StratifiedKFold
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score,
-    classification_report, confusion_matrix, ConfusionMatrixDisplay,
+    confusion_matrix, ConfusionMatrixDisplay,
     roc_auc_score, RocCurveDisplay, PrecisionRecallDisplay
 )
 from sklearn.linear_model import LogisticRegression
@@ -30,6 +30,7 @@ from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassif
 from sklearn.inspection import permutation_importance
 from sklearn.base import clone
 import joblib
+from metrics import display
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 RANDOM_STATE = 42
@@ -199,7 +200,6 @@ def main():
         fitted[name] = pipe
         results.append(score)
         predictions[name] = pred
-        print(f"\n{name}\n", classification_report(y_test, pred, zero_division=0))
 
     if args.tune:
         print("\nTuning Random Forest (this may take several minutes)...")
@@ -238,9 +238,8 @@ def main():
     best_model = fitted[best_name]
     best_pred = predictions[best_name]
     print(f"\nBest model by F1: {best_name}")
-    print("\nFinal classification report:\n", classification_report(y_test, best_pred, zero_division=0))
-
     cm = confusion_matrix(y_test, best_pred)
+    display(y_test, best_pred, out)
 
     disp = ConfusionMatrixDisplay(
     confusion_matrix=cm,
