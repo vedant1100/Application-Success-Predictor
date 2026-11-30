@@ -72,7 +72,6 @@ The script compares:
 1. Logistic Regression
 2. Decision Tree
 3. Random Forest
-4. HistGradientBoosting
 
 With `--tune`, it uses `RandomizedSearchCV` with stratified 5-fold cross-validation to tune a Random Forest. F1-score is used as the tuning objective because class distribution may be imbalanced.
 
@@ -92,7 +91,6 @@ Do not use accuracy alone. Explain false positives (model predicts popular, but 
 ## 7. Outputs
 
 The script creates an `outputs/` directory containing:
-- `model_comparison.csv`
 - `baseline_results.txt` (when saving is selected at the prompt)
 - `class_distribution.png`
 - `success_by_category.png`
@@ -100,10 +98,6 @@ The script creates an `outputs/` directory containing:
 - `best_model_roc_curve.png`
 - `best_model_precision_recall_curve.png`
 - `feature_importance.png`
-- `permutation_importance.csv`
-- `misclassified_examples.csv`
-- `best_app_success_model.joblib`
-- `model_metadata.json`
 
 ## 8. Suggested experiments for the class report
 
@@ -118,7 +112,6 @@ The script creates an `outputs/` directory containing:
 
 - Install counts are bucketed/rounded in the source dataset and represent a snapshot.
 - Some predictors (such as current Android requirement or current app size) may have been recorded after launch; they are not guaranteed to be known at launch.
-- The dataset may contain duplicate, stale, or inconsistent records.
 - A historical association is not causal evidence: the model does not prove that changing an app's price or category will cause more installs.
 - Do not present predictions as investment, business, or launch guarantees.
 

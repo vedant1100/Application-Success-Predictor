@@ -73,43 +73,73 @@ def clean_android_version(value):
     match = re.search(r"\d+(?:\.\d+)?", s)
     return float(match.group()) if match else np.nan
 
-def load_and_prepare(path, threshold):
+
+def load_and_prepare(path, threshold, feature_engineering=True):
     df = pd.read_csv(path)
     required = {"App", "Installs"}
     missing = required - set(df.columns)
     if missing:
-        raise ValueError(f"Dataset is missing required columns: {sorted(missing)}")
+        raise ValueError(
+            f"Dataset is missing required columns: {sorted(missing)}"
+        )
 
     # Keep one record per app to reduce duplicate-app leakage.
     df = df.drop_duplicates(subset=["App"], keep="last").copy()
     df["installs_numeric"] = df["Installs"].apply(parse_installs)
     df = df.dropna(subset=["installs_numeric"])
-    df["success"] = (df["installs_numeric"] >= threshold).astype(int)
+    df["success"] = (
+        df["installs_numeric"] >= threshold
+    ).astype(int)
 
-    # Deliberately exclude post-launch signals (Rating, Reviews, Installs),
-    # app name, and other identifiers from predictors.
+    # Original input features
     feature_cols = [
         "Category", "Type", "Price", "Size", "Content Rating",
         "Genres", "Android Ver"
     ]
+
     absent = [c for c in feature_cols if c not in df.columns]
     if absent:
-        raise ValueError(f"Dataset is missing expected feature columns: {absent}")
+        raise ValueError(
+            f"Dataset is missing expected feature columns: {absent}"
+        )
 
     X = df[feature_cols].copy()
+
+    # Existing preprocessing
     X["Price"] = X["Price"].apply(parse_price)
     X["Size"] = X["Size"].apply(parse_size_mb)
     X["Android Ver"] = X["Android Ver"].apply(clean_android_version)
 
-    for c in ["Category", "Type", "Content Rating", "Genres"]:
+    if feature_engineering:
+        # Add size bands alongside the numeric app size feature.
+        X["Size_MB"] = X["Size"]
+        X["Size_Category"] = pd.cut(
+            X["Size_MB"],
+            bins=[-np.inf, 10, 50, np.inf],
+            labels=["Small", "Medium", "Large"]
+        )
+        X = X.drop(columns=["Size"])
+
+    # Clean categorical columns
+    categorical_cols = ["Category", "Type", "Content Rating", "Genres"]
+    if feature_engineering:
+        categorical_cols.append("Size_Category")
+
+    for c in categorical_cols:
         X[c] = (
             X[c]
             .astype(object)
-            .replace({"nan": np.nan, "NaN": np.nan, "": np.nan})
-    )
+            .replace({
+                "nan": np.nan,
+                "NaN": np.nan,
+                "": np.nan
+            })
+        )
 
     y = df["success"].astype(int)
+
     return X, y, df
+
 
 def make_preprocessor(X):
     numeric = X.select_dtypes(include=["number"]).columns.tolist()
@@ -143,6 +173,34 @@ def evaluate(name, model, X_test, y_test):
         scores["roc_auc"] = np.nan
     return scores, pred
 
+'''------------------ Feature Engineering (convert size to MB)--------------------'''
+
+def convert_size_to_mb(value):
+    """
+    Convert app size into MB.
+    Handles MB, KB and missing/invalid values.
+    """
+    if pd.isna(value):
+        return np.nan
+
+    value = str(value).strip()
+
+    if value in ["Varies with device", ""]:
+        return np.nan
+
+    try:
+        if value.endswith("M"):
+            return float(value[:-1])
+
+        elif value.endswith("k"):
+            return float(value[:-1]) / 1024
+
+        else:
+            return np.nan
+
+    except ValueError:
+        return np.nan
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="data/googleplaystore.csv")
@@ -152,7 +210,14 @@ def main():
 
     out = Path("outputs")
     out.mkdir(exist_ok=True)
-    X, y, raw = load_and_prepare(args.data, args.threshold)
+    X_before, y, raw = load_and_prepare(
+        args.data, args.threshold, feature_engineering=False
+    )
+    X, y_after, _ = load_and_prepare(
+        args.data, args.threshold, feature_engineering=True
+    )
+    if not y.equals(y_after):
+        raise ValueError("Before/after datasets do not have matching target rows.")
 
     print("\nDATASET OVERVIEW")
     print(f"Rows: {len(X):,} | Features: {X.shape[1]} | Successful class: {y.mean():.1%}")
@@ -178,10 +243,10 @@ def main():
         plt.savefig(out / "success_by_category.png", dpi=150)
         plt.close()
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=RANDOM_STATE, stratify=y
+    train_indices, test_indices = train_test_split(
+        np.arange(len(y)), test_size=0.20, random_state=RANDOM_STATE, stratify=y
     )
-    preprocessor = make_preprocessor(X_train)
+    y_train, y_test = y.iloc[train_indices], y.iloc[test_indices]
 
     candidates = {
         "Logistic Regression": LogisticRegression(max_iter=2000, class_weight="balanced", random_state=RANDOM_STATE),
@@ -193,13 +258,33 @@ def main():
     fitted = {}
     results = []
     predictions = {}
-    for name, estimator in candidates.items():
-        pipe = Pipeline([("prep", clone(preprocessor)), ("model", estimator)])
-        pipe.fit(X_train, y_train)
-        score, pred = evaluate(name, pipe, X_test, y_test)
-        fitted[name] = pipe
-        results.append(score)
-        predictions[name] = pred
+    comparison_results = []
+    for feature_set, variant_X in [
+        ("Before feature engineering", X_before),
+        ("After feature engineering", X),
+    ]:
+        X_train_variant = variant_X.iloc[train_indices]
+        X_test_variant = variant_X.iloc[test_indices]
+        preprocessor = make_preprocessor(X_train_variant)
+
+        for name, estimator in candidates.items():
+            pipe = Pipeline([("prep", clone(preprocessor)), ("model", clone(estimator))])
+            pipe.fit(X_train_variant, y_train)
+            score, pred = evaluate(name, pipe, X_test_variant, y_test)
+            comparison_results.append({"feature_set": feature_set, **score})
+
+            if feature_set == "After feature engineering":
+                fitted[name] = pipe
+                results.append(score)
+                predictions[name] = pred
+
+    comparison_df = pd.DataFrame(comparison_results)
+    comparison_df.to_csv(out / "feature_engineering_comparison.csv", index=False)
+    print("\nBEFORE / AFTER FEATURE ENGINEERING\n", comparison_df.to_string(index=False))
+
+    # Use the engineered feature set for the remaining reports and artifacts.
+    X_train, X_test = X.iloc[train_indices], X.iloc[test_indices]
+    preprocessor = make_preprocessor(X_train)
 
     if args.tune:
         print("\nTuning Random Forest (this may take several minutes)...")
@@ -230,9 +315,6 @@ def main():
         print("Best cross-validation F1:", search.best_score_)
 
     results_df = pd.DataFrame(results).sort_values("f1", ascending=False)
-    results_df.to_csv(out / "model_comparison.csv", index=False)
-    print("\nMODEL COMPARISON\n", results_df.to_string(index=False))
-
     # Select best model by F1, not accuracy alone.
     best_name = results_df.iloc[0]["model"]
     best_model = fitted[best_name]
@@ -283,16 +365,6 @@ def main():
         plt.savefig(out / "best_model_precision_recall_curve.png", dpi=150)
         plt.close()
 
-    # Error analysis: inspect false positives and false negatives.
-    error_df = X_test.copy()
-    error_df["actual"] = y_test
-    error_df["predicted"] = best_pred
-    error_df["error_type"] = np.select(
-        [(y_test.values == 0) & (best_pred == 1), (y_test.values == 1) & (best_pred == 0)],
-        ["False Positive", "False Negative"], default="Correct"
-    )
-    error_df[error_df["error_type"] != "Correct"].to_csv(out / "misclassified_examples.csv", index=True)
-
     # Permutation importance evaluated on held-out rows.
     try:
         perm = permutation_importance(
@@ -304,13 +376,13 @@ def main():
             "importance_mean": perm.importances_mean,
             "importance_std": perm.importances_std
         }).sort_values("importance_mean", ascending=False)
-        importance.to_csv(out / "permutation_importance.csv", index=False)
-        plt.figure(figsize=(8, 5))
-        sns.barplot(data=importance, x="importance_mean", y="feature")
-        plt.title("Permutation feature importance (F1 decrease)")
-        plt.tight_layout()
-        plt.savefig(out / "feature_importance.png", dpi=150)
-        plt.close()
+        # importance.to_csv(out / "permutation_importance.csv", index=False)
+        # plt.figure(figsize=(8, 5))
+        # # sns.barplot(data=importance, x="importance_mean", y="feature")
+        # plt.title("Permutation feature importance (F1 decrease)")
+        # plt.tight_layout()
+        # plt.savefig(out / "feature_importance.png", dpi=150)
+        # plt.close()
     except Exception as exc:
         print("Could not calculate permutation importance:", exc)
 
@@ -333,21 +405,9 @@ def main():
 
     print("\n========== SUCCESSFUL APP PREDICTIONS ==========")
     print(f"Total predicted successful apps: {len(successful_apps)}")
-    # print(successful_apps.head(20).to_string())
 
     print("\n========== UNSUCCESSFUL APP PREDICTIONS ==========")
     print(f"Total predicted unsuccessful apps: {len(unsuccessful_apps)}")
-    # print(unsuccessful_apps.head(20).to_string())
-
-    # successful_apps.to_csv(
-    #     out / "predicted_successful_apps.csv",
-    #     index=False
-    # )
-
-    # unsuccessful_apps.to_csv(
-    #     out / "predicted_unsuccessful_apps.csv",
-    #     index=False
-    # )
     
     print(f"\nSaved model, metrics, plots and error analysis in: {out.resolve()}")
 
