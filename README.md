@@ -9,10 +9,11 @@ A supervised binary-classification project that estimates whether a Google Play 
 Download the Google Play Store Apps CSV from:
 https://www.kaggle.com/datasets/lava18/google-play-store-apps
 
-Place the file at:
+Prepare separate training and test CSV files with no overlapping apps, for example:
 
 ```text
-data/googleplaystore.csv
+data/train.csv
+data/test.csv
 ```
 
 The script expects columns commonly found in this dataset, including `App`, `Installs`, `Category`, `Type`, `Price`, `Size`, `Content Rating`, `Genres`, and `Android Ver`.
@@ -44,36 +45,42 @@ pip install -r requirements.txt
 
 ## 4. Run
 
-From the project root:
+From the project root, train and select a model using training data and cross-validation:
 
 ```bash
-python src/train.py --data data/googleplaystore.csv
+python src/train.py train --train-data data/googleplaystore.csv
 ```
 
-After displaying the classification report, the script asks whether to save it to
-`outputs/baseline_results.txt`. Answering yes overwrites that file; answering no
-leaves it unchanged.
+Repeat training or tuning as needed. Do not use the test file to choose features or models.
 
-Run hyperparameter tuning as well:
+To tune Random Forest during training:
 
 ```bash
-python src/train.py --data data/googleplaystore.csv --tune
+python src/train.py train --train-data data/googleplaystore.csv --tune
 ```
 
-Change the success threshold if desired:
+After settling on a model, evaluate it on the test file once:
 
 ```bash
-python src/train.py --data data/googleplaystore.csv --threshold 500000
+python src/train.py evaluate --test-data data/googleplaystore.csv
 ```
+
+To enter an app's attributes interactively and get a prediction:
+
+```bash
+python src/train.py predict
+```
+
+Evaluation asks whether to save the classification report to `outputs/baseline_results.txt`.
 
 ## 5. Models
 
-The script compares:
+Training compares feature sets and these models using stratified 5-fold cross-validation:
 1. Logistic Regression
 2. Decision Tree
 3. Random Forest
 
-With `--tune`, it uses `RandomizedSearchCV` with stratified 5-fold cross-validation to tune a Random Forest. F1-score is used as the tuning objective because class distribution may be imbalanced.
+With `--tune`, it uses `RandomizedSearchCV` with stratified 5-fold cross-validation to tune a Random Forest. F1-score is used as the selection objective because class distribution may be imbalanced. The test data is used only by the separate evaluation command.
 
 ## 6. Evaluation
 
@@ -92,12 +99,16 @@ Do not use accuracy alone. Explain false positives (model predicts popular, but 
 
 The script creates an `outputs/` directory containing:
 - `baseline_results.txt` (when saving is selected at the prompt)
+- `final_test_results.csv`
+- `feature_engineering_comparison.csv`
+- `best_app_success_model.joblib`
+- `model_metadata.json`
 - `class_distribution.png`
 - `success_by_category.png`
+- `attribute_contribution.png`
 - `best_model_confusion_matrix.png`
 - `best_model_roc_curve.png`
 - `best_model_precision_recall_curve.png`
-- `feature_importance.png`
 
 ## 8. Suggested experiments for the class report
 
