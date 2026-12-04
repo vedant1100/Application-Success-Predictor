@@ -1,7 +1,9 @@
 """
 Smartphone App Success Prediction
 Run:
-    python src/train.py --data data/googleplaystore.csv --threshold 1000000
+    python src/train.py train --train-data data/train.csv
+    python src/train.py evaluate --test-data data/test.csv
+    python src/train.py predict
 """
 from pathlib import Path
 import argparse
@@ -18,7 +20,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split, RandomizedSearchCV, StratifiedKFold
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, cross_val_score
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score,
     confusion_matrix, ConfusionMatrixDisplay,
@@ -107,18 +109,20 @@ def load_and_prepare(path, threshold, feature_engineering=True):
 
     # Existing preprocessing
     X["Price"] = X["Price"].apply(parse_price)
-    X["Size"] = X["Size"].apply(parse_size_mb)
     X["Android Ver"] = X["Android Ver"].apply(clean_android_version)
 
     if feature_engineering:
-        # Add size bands alongside the numeric app size feature.
-        X["Size_MB"] = X["Size"]
+        # Convert app size to MB, then add size bands as a categorical feature.
+        X["Size_MB"] = X["Size"].apply(convert_size_to_mb)
         X["Size_Category"] = pd.cut(
             X["Size_MB"],
             bins=[-np.inf, 10, 50, np.inf],
             labels=["Small", "Medium", "Large"]
         )
         X = X.drop(columns=["Size"])
+    else:
+        # Keep a numeric Size column in the before-engineering feature set.
+        X["Size"] = X["Size"].apply(parse_size_mb)
 
     # Clean categorical columns
     categorical_cols = ["Category", "Type", "Content Rating", "Genres"]
@@ -160,6 +164,9 @@ def make_preprocessor(X):
 
 def evaluate(name, model, X_test, y_test):
     pred = model.predict(X_test)
+    positive_scores = None
+    if hasattr(model, "predict_proba") and len(np.unique(y_test)) == 2:
+        positive_scores = model.predict_proba(X_test)[:, 1]
     scores = {
         "model": name,
         "accuracy": accuracy_score(y_test, pred),
@@ -167,11 +174,11 @@ def evaluate(name, model, X_test, y_test):
         "recall": recall_score(y_test, pred, zero_division=0),
         "f1": f1_score(y_test, pred, zero_division=0),
     }
-    if hasattr(model, "predict_proba") and len(np.unique(y_test)) == 2:
-        scores["roc_auc"] = roc_auc_score(y_test, model.predict_proba(X_test)[:, 1])
+    if positive_scores is not None:
+        scores["roc_auc"] = roc_auc_score(y_test, positive_scores)
     else:
         scores["roc_auc"] = np.nan
-    return scores, pred
+    return scores, pred, positive_scores
 
 '''------------------ Feature Engineering (convert size to MB)--------------------'''
 
@@ -202,19 +209,38 @@ def convert_size_to_mb(value):
         return np.nan
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default="data/googleplaystore.csv")
-    parser.add_argument("--threshold", type=int, default=TARGET_THRESHOLD)
-    parser.add_argument("--tune", action="store_true", help="Run RandomizedSearchCV for Random Forest")
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(description="Train or evaluate the app success model.")
+    commands = parser.add_subparsers(dest="command", required=True)
 
-    out = Path("outputs")
-    out.mkdir(exist_ok=True)
+    train_parser = commands.add_parser("train", help="Select and fit a model using training data only.")
+    train_parser.add_argument("--train-data", required=True, help="CSV used for training and cross-validation")
+    train_parser.add_argument("--threshold", type=int, default=TARGET_THRESHOLD)
+    train_parser.add_argument("--tune", action="store_true", help="Tune Random Forest using training data only")
+    train_parser.add_argument("--output-dir", default="outputs")
+
+    evaluate_parser = commands.add_parser("evaluate", help="Evaluate a saved model on a separate test CSV.")
+    evaluate_parser.add_argument("--test-data", required=True, help="Separate CSV reserved for final evaluation")
+    evaluate_parser.add_argument("--model", default="outputs/best_app_success_model.joblib")
+    evaluate_parser.add_argument("--output-dir", help="Defaults to the model's directory")
+
+    predict_parser = commands.add_parser("predict", help="Enter one app's attributes and predict its success class.")
+    predict_parser.add_argument("--model", default="outputs/best_app_success_model.joblib")
+
+    args = parser.parse_args()
+    if args.command == "evaluate":
+        evaluate_saved_model(args)
+        return
+    if args.command == "predict":
+        predict_interactive(args)
+        return
+
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
     X_before, y, raw = load_and_prepare(
-        args.data, args.threshold, feature_engineering=False
+        args.train_data, args.threshold, feature_engineering=False
     )
     X, y_after, _ = load_and_prepare(
-        args.data, args.threshold, feature_engineering=True
+        args.train_data, args.threshold, feature_engineering=True
     )
     if not y.equals(y_after):
         raise ValueError("Before/after datasets do not have matching target rows.")
@@ -243,10 +269,7 @@ def main():
         plt.savefig(out / "success_by_category.png", dpi=150)
         plt.close()
 
-    train_indices, test_indices = train_test_split(
-        np.arange(len(y)), test_size=0.20, random_state=RANDOM_STATE, stratify=y
-    )
-    y_train, y_test = y.iloc[train_indices], y.iloc[test_indices]
+    y_train = y
 
     candidates = {
         "Logistic Regression": LogisticRegression(max_iter=2000, class_weight="balanced", random_state=RANDOM_STATE),
@@ -255,39 +278,41 @@ def main():
         # "Hist Gradient Boosting": HistGradientBoostingClassifier(max_iter=150, learning_rate=0.08, max_leaf_nodes=15, random_state=RANDOM_STATE)
     }
 
-    fitted = {}
-    results = []
-    predictions = {}
+    # Select the feature set and model using cross-validation on training data only.
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
     comparison_results = []
+    candidates_by_cv = []
     for feature_set, variant_X in [
         ("Before feature engineering", X_before),
         ("After feature engineering", X),
     ]:
-        X_train_variant = variant_X.iloc[train_indices]
-        X_test_variant = variant_X.iloc[test_indices]
+        X_train_variant = variant_X
         preprocessor = make_preprocessor(X_train_variant)
 
         for name, estimator in candidates.items():
             pipe = Pipeline([("prep", clone(preprocessor)), ("model", clone(estimator))])
-            pipe.fit(X_train_variant, y_train)
-            score, pred = evaluate(name, pipe, X_test_variant, y_test)
-            comparison_results.append({"feature_set": feature_set, **score})
+            cv_f1 = cross_val_score(
+                pipe, X_train_variant, y_train, cv=cv, scoring="f1", n_jobs=-1
+            )
+            mean_cv_f1 = float(cv_f1.mean())
+            comparison_results.append({
+                "feature_set": feature_set,
+                "model": name,
+                "cv_f1_mean": mean_cv_f1,
+                "cv_f1_std": float(cv_f1.std()),
+            })
+            candidates_by_cv.append({
+                "feature_set": feature_set,
+                "model": name,
+                "cv_f1_mean": mean_cv_f1,
+                "estimator": estimator,
+            })
 
-            if feature_set == "After feature engineering":
-                fitted[name] = pipe
-                results.append(score)
-                predictions[name] = pred
-
-    comparison_df = pd.DataFrame(comparison_results)
-    comparison_df.to_csv(out / "feature_engineering_comparison.csv", index=False)
-    print("\nBEFORE / AFTER FEATURE ENGINEERING\n", comparison_df.to_string(index=False))
-
-    # Use the engineered feature set for the remaining reports and artifacts.
-    X_train, X_test = X.iloc[train_indices], X.iloc[test_indices]
-    preprocessor = make_preprocessor(X_train)
-
+    # Optional hyperparameter tuning also uses training data only.
     if args.tune:
-        print("\nTuning Random Forest (this may take several minutes)...")
+        print("\nTuning Random Forest with training data only (this may take several minutes)...")
+        X_train_engineered = X
+        preprocessor = make_preprocessor(X_train_engineered)
         rf_pipe = Pipeline([
             ("prep", clone(preprocessor)),
             ("model", RandomForestClassifier(
@@ -301,115 +326,214 @@ def main():
             "model__min_samples_leaf": [1, 2, 4],
             "model__max_features": ["sqrt", 0.7]
         }
-        cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
         search = RandomizedSearchCV(
             rf_pipe, param_grid, n_iter=12, scoring="f1",
-            cv=cv, random_state=RANDOM_STATE, n_jobs=-1, verbose=1
+            cv=cv, random_state=RANDOM_STATE, n_jobs=-1, verbose=1,
+            refit=False
         )
-        search.fit(X_train, y_train)
-        tuned_score, tuned_pred = evaluate("Tuned Random Forest", search.best_estimator_, X_test, y_test)
-        fitted["Tuned Random Forest"] = search.best_estimator_
-        results.append(tuned_score)
-        predictions["Tuned Random Forest"] = tuned_pred
+        search.fit(X_train_engineered, y_train)
+        candidates_by_cv.append({
+            "feature_set": "After feature engineering",
+            "model": "Tuned Random Forest",
+            "cv_f1_mean": float(search.best_score_),
+            "estimator": clone(rf_pipe).set_params(**search.best_params_).named_steps["model"],
+        })
+        comparison_results.append({
+            "feature_set": "After feature engineering",
+            "model": "Tuned Random Forest",
+            "cv_f1_mean": float(search.best_score_),
+            "cv_f1_std": np.nan,
+        })
         print("Best parameters:", search.best_params_)
         print("Best cross-validation F1:", search.best_score_)
 
-    results_df = pd.DataFrame(results).sort_values("f1", ascending=False)
-    # Select best model by F1, not accuracy alone.
-    best_name = results_df.iloc[0]["model"]
-    best_model = fitted[best_name]
-    best_pred = predictions[best_name]
-    print(f"\nBest model by F1: {best_name}")
-    cm = confusion_matrix(y_test, best_pred)
-    display(y_test, best_pred, out)
-
-    disp = ConfusionMatrixDisplay(
-    confusion_matrix=cm,
-    display_labels=["Below threshold", "At/above threshold"]
+    comparison_df = pd.DataFrame(comparison_results).sort_values(
+        "cv_f1_mean", ascending=False
     )
+    comparison_df.to_csv(out / "feature_engineering_comparison.csv", index=False)
+    print("\nCROSS-VALIDATION MODEL / FEATURE SET COMPARISON\n", comparison_df.to_string(index=False))
 
-    disp.plot(cmap="Blues", values_format="d")
+    best_choice = max(candidates_by_cv, key=lambda item: item["cv_f1_mean"])
+    best_name = best_choice["model"]
+    best_feature_set = best_choice["feature_set"]
+    best_X = X_before if best_feature_set == "Before feature engineering" else X
+    X_train = best_X
+    final_preprocessor = make_preprocessor(X_train)
+    best_model = Pipeline([
+        ("prep", final_preprocessor),
+        ("model", clone(best_choice["estimator"]))
+    ])
+    best_model.fit(X_train, y_train)
 
-    # Add TP, TN, FP, FN labels inside the cells
-    labels = [
-        ["True Negative", "False Positive"],
-        ["False Negative", "True Positive"]
-    ]
-
-    for i in range(2):
-        for j in range(2):
-            disp.ax_.text(
-                j, i,
-                f"\n{labels[i][j]}",
-                ha="center",
-                va="top",
-                color="black",
-                fontsize=11,
-                fontweight="bold"
-            )
-
-    plt.title(f"Confusion matrix — {best_name}")
-    plt.tight_layout()
-    plt.savefig(out / "best_model_confusion_matrix.png", dpi=150)
-    plt.close()
-
-    if hasattr(best_model, "predict_proba"):
-        RocCurveDisplay.from_estimator(best_model, X_test, y_test)
-        plt.title(f"ROC curve — {best_name}")
-        plt.tight_layout()
-        plt.savefig(out / "best_model_roc_curve.png", dpi=150)
-        plt.close()
-        PrecisionRecallDisplay.from_estimator(best_model, X_test, y_test)
-        plt.title(f"Precision-recall curve — {best_name}")
-        plt.tight_layout()
-        plt.savefig(out / "best_model_precision_recall_curve.png", dpi=150)
-        plt.close()
-
-    # Permutation importance evaluated on held-out rows.
+    # Permutation importance is computed on training rows, never on the test split.
     try:
         perm = permutation_importance(
-            best_model, X_test, y_test, n_repeats=8,
+            best_model, X_train, y_train, n_repeats=8,
             random_state=RANDOM_STATE, scoring="f1", n_jobs=-1
         )
         importance = pd.DataFrame({
-            "feature": X_test.columns,
+            "feature": X_train.columns,
             "importance_mean": perm.importances_mean,
             "importance_std": perm.importances_std
         }).sort_values("importance_mean", ascending=False)
         # importance.to_csv(out / "permutation_importance.csv", index=False)
-        # plt.figure(figsize=(8, 5))
-        # # sns.barplot(data=importance, x="importance_mean", y="feature")
-        # plt.title("Permutation feature importance (F1 decrease)")
-        # plt.tight_layout()
-        # plt.savefig(out / "feature_importance.png", dpi=150)
-        # plt.close()
+        # Plot original input attributes so the chart can guide feature selection.
+        # Training-set importance is descriptive and should not drive final test evaluation.
+        chart_data = importance.sort_values("importance_mean", ascending=True)
+        plt.figure(figsize=(9, max(4, 0.55 * len(chart_data))))
+        plt.barh(
+            chart_data["feature"],
+            chart_data["importance_mean"],
+            xerr=chart_data["importance_std"],
+            color="#4C78A8",
+            capsize=3,
+        )
+        plt.axvline(0, color="black", linewidth=0.8)
+        plt.xlabel("Decrease in training F1 after shuffling attribute")
+        plt.ylabel("Attribute")
+        plt.title(f"Attribute contribution for feature selection ({best_name})")
+        plt.tight_layout()
+        plt.savefig(out / "attribute_contribution.png", dpi=200, bbox_inches="tight")
+        plt.close()
     except Exception as exc:
         print("Could not calculate permutation importance:", exc)
 
     joblib.dump(best_model, out / "best_app_success_model.joblib")
     metadata = {
         "target_definition": f"1 if installs >= {args.threshold:,}; otherwise 0",
+        "threshold": args.threshold,
         "best_model": best_name,
-        "feature_columns": list(X.columns),
+        "selected_feature_set": best_feature_set,
+        "feature_columns": list(best_X.columns),
         "excluded_columns": ["App", "Rating", "Reviews", "Installs"],
         "random_state": RANDOM_STATE
     }
     (out / "model_metadata.json").write_text(json.dumps(metadata, indent=2))
+    print(f"\nTrained model and saved training artifacts in: {out.resolve()}")
 
-    # Display successful and unsuccessful predictions
 
-    predictions = best_model.predict(X_test)
+def predict_interactive(args):
+    model_path = Path(args.model)
+    metadata_path = model_path.parent / "model_metadata.json"
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"Model metadata not found: {metadata_path}")
 
-    successful_apps = X_test[predictions == 1].copy()
-    unsuccessful_apps = X_test[predictions == 0].copy()
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    prompts = [
+        ("Category", "e.g. GAME"),
+        ("Type", "Free or Paid"),
+        ("Price", "e.g. 0 or $2.99"),
+        ("Size", "e.g. 19M or 512k"),
+        ("Content Rating", "e.g. Everyone"),
+        ("Genres", "e.g. Action"),
+        ("Android Ver", "e.g. 4.0.3 and up"),
+    ]
+    values = {}
+    print("Enter app attributes (copy values from a dataset row; leave unknown values blank).")
+    for column, example in prompts:
+        value = input(f"{column} ({example}): ").strip()
+        values[column] = value if value else np.nan
 
-    print("\n========== SUCCESSFUL APP PREDICTIONS ==========")
-    print(f"Total predicted successful apps: {len(successful_apps)}")
+    row = pd.DataFrame([values])
+    row["Price"] = row["Price"].apply(parse_price)
+    row["Android Ver"] = row["Android Ver"].apply(clean_android_version)
+    feature_engineering = metadata["selected_feature_set"] == "After feature engineering"
+    if feature_engineering:
+        row["Size_MB"] = row["Size"].apply(convert_size_to_mb)
+        row["Size_Category"] = pd.cut(
+            row["Size_MB"],
+            bins=[-np.inf, 10, 50, np.inf],
+            labels=["Small", "Medium", "Large"]
+        )
+        row = row.drop(columns=["Size"])
+    else:
+        row["Size"] = row["Size"].apply(parse_size_mb)
 
-    print("\n========== UNSUCCESSFUL APP PREDICTIONS ==========")
-    print(f"Total predicted unsuccessful apps: {len(unsuccessful_apps)}")
-    
-    print(f"\nSaved model, metrics, plots and error analysis in: {out.resolve()}")
+    for column in ["Category", "Type", "Content Rating", "Genres", "Size_Category"]:
+        if column in row.columns:
+            row[column] = row[column].astype(object).replace({"": np.nan, "nan": np.nan, "NaN": np.nan})
+
+    feature_columns = metadata["feature_columns"]
+    row = row[feature_columns]
+    model = joblib.load(model_path)
+    prediction = int(model.predict(row)[0])
+    label = "Successful" if prediction == 1 else "Unsuccessful"
+    print(f"\nPrediction: {label}")
+    print(f"Success means installs >= {metadata['threshold']:,}.")
+    if hasattr(model, "predict_proba"):
+        probability = float(model.predict_proba(row)[0, 1])
+        print(f"Estimated probability of success: {probability:.1%}")
+
+
+def evaluate_saved_model(args):
+    model_path = Path(args.model)
+    metadata_path = model_path.parent / "model_metadata.json"
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"Model metadata not found: {metadata_path}")
+
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    threshold = int(metadata["threshold"])
+    feature_engineering = metadata["selected_feature_set"] == "After feature engineering"
+    X_test, y_test, _ = load_and_prepare(
+        args.test_data, threshold, feature_engineering=feature_engineering
+    )
+    feature_columns = metadata["feature_columns"]
+    missing = set(feature_columns) - set(X_test.columns)
+    if missing:
+        raise ValueError(f"Test dataset is missing model features: {sorted(missing)}")
+    X_test = X_test[feature_columns]
+
+    best_model = joblib.load(model_path)
+    scores, predictions, positive_scores = evaluate(
+        metadata["best_model"], best_model, X_test, y_test
+    )
+    out = Path(args.output_dir) if args.output_dir else model_path.parent
+    out.mkdir(parents=True, exist_ok=True)
+    print("\nFinal held-out test results:\n", pd.Series(scores).to_string())
+    pd.DataFrame([scores]).to_csv(out / "final_test_results.csv", index=False)
+    display(y_test, predictions, out)
+
+    cm = confusion_matrix(y_test, predictions)
+    disp = ConfusionMatrixDisplay(
+        confusion_matrix=cm,
+        display_labels=["Below threshold", "At/above threshold"]
+    )
+    disp.plot(cmap="Blues", values_format="d")
+    labels = [
+        ["True Negative", "False Positive"],
+        ["False Negative", "True Positive"]
+    ]
+    for i in range(2):
+        for j in range(2):
+            disp.ax_.text(
+                j, i, f"\n{labels[i][j]}", ha="center", va="top",
+                color="black", fontsize=11, fontweight="bold"
+            )
+    plt.title(f"Confusion matrix — {metadata['best_model']}")
+    plt.tight_layout()
+    plt.savefig(out / "best_model_confusion_matrix.png", dpi=150)
+    plt.close()
+
+    if positive_scores is not None:
+        RocCurveDisplay.from_predictions(y_test, positive_scores)
+        plt.title(f"ROC curve — {metadata['best_model']}")
+        plt.tight_layout()
+        plt.savefig(out / "best_model_roc_curve.png", dpi=150)
+        plt.close()
+        PrecisionRecallDisplay.from_predictions(y_test, positive_scores)
+        plt.title(f"Precision-recall curve — {metadata['best_model']}")
+        plt.tight_layout()
+        plt.savefig(out / "best_model_precision_recall_curve.png", dpi=150)
+        plt.close()
+
+    print(f"\nPredicted successful apps: {int((predictions == 1).sum())}")
+    print(f"Predicted unsuccessful apps: {int((predictions == 0).sum())}")
+    print(f"\nSaved final test evaluation in: {out.resolve()}")
+
 
 if __name__ == "__main__":
     main()
